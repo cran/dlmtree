@@ -28,12 +28,13 @@ using Eigen::Lower;
  * @param newTree if true, recalculate node-specific values
  * @return treeMHR 
  */
-treeMHR dlnmMHR(std::vector<Node*> nodes, tdlmCtr *ctr,
-                VectorXd ZtR, double var, Node* tree, bool newTree)
+treeMHR dlnmMHR(const std::vector<Node*> &nodes, tdlmCtr *ctr,
+                const VectorXd &ZtR, double var, Node* tree, bool newTree)
 {
   treeMHR out;
+  out.valid = true;
   int pX = int(nodes.size());
-  
+
   if ((pX == 1) && (!ctr->binomial) && (!ctr->zinb)) { // single terminal node, cont. response
     double VTheta = var / (var * ctr->VTheta1Inv + 1.0);
     double XtVzInvR = (ctr->X1).dot(ctr->R) - (ctr->VgZtX1).dot(ZtR);
@@ -48,7 +49,6 @@ treeMHR dlnmMHR(std::vector<Node*> nodes, tdlmCtr *ctr,
     out.logVThetaChol = log(VThetaChol);
 
   } else { // 2+ terminal nodes or binomial response
-
     MatrixXd ZtX(ctr->pZ, pX);      ZtX.setZero();
     MatrixXd VgZtX(ctr->pZ, pX);    VgZtX.setZero();
 
@@ -68,7 +68,7 @@ treeMHR dlnmMHR(std::vector<Node*> nodes, tdlmCtr *ctr,
     }
 
     // * Calculate covariance matrix V_theta
-    MatrixXd tempV(pX, pX);
+    MatrixXd tempV(pX, pX); tempV.setZero();
     VectorXd XtVzInvR(pX);
     
     if (ctr->binomial) {
@@ -97,21 +97,61 @@ treeMHR dlnmMHR(std::vector<Node*> nodes, tdlmCtr *ctr,
 
     XtVzInvR.noalias() -= VgZtX.transpose() * ZtR;
     tempV.diagonal().array() += 1.0 / var;
-    const MatrixXd VTheta = tempV.inverse();
-    const MatrixXd VThetaChol = VTheta.llt().matrixL();
-    const VectorXd ThetaHat = VTheta * XtVzInvR;
-    
-    // const VectorXd XtVzInvR =
-    //   out.Xd.transpose() * ctr->R - VgZtX.transpose() * ZtR;
+    Eigen::LLT<MatrixXd> llt(tempV);
+    if (llt.info() != Eigen::Success) { 
+      out.valid = false; return out; 
+    }  
 
+    const VectorXd ThetaHat = llt.solve(XtVzInvR);
+
+    VectorXd z(pX);
+    for (int i = 0; i < pX; ++i) z[i] = R::norm_rand();
     out.draw = ThetaHat;
-    out.draw.noalias() += VThetaChol * as<VectorXd>(rnorm(pX, 0, sqrt(ctr->sigma2)));
+    out.draw.noalias() += sqrt(ctr->sigma2) * llt.matrixU().solve(z);   // Cov = P^{-1}
+
     out.beta = ThetaHat.dot(XtVzInvR);
-    out.logVThetaChol = VThetaChol.diagonal().array().log().sum();
+    out.logVThetaChol = -llt.matrixLLT().diagonal().array().log().sum();
+
+    // tempV.diagonal().array() += 1e-6 * tempV.diagonal().mean();
+    // const MatrixXd VTheta = tempV.inverse();
+    // const MatrixXd VThetaChol = VTheta.llt().matrixL();
+    // const VectorXd ThetaHat = VTheta * XtVzInvR;
+    
+    // // const VectorXd XtVzInvR =
+    // //   out.Xd.transpose() * ctr->R - VgZtX.transpose() * ZtR;
+
+    // out.draw = ThetaHat;
+    // out.draw.noalias() += VThetaChol * as<VectorXd>(rnorm(pX, 0, sqrt(ctr->sigma2)));
+    // out.beta = ThetaHat.dot(XtVzInvR);
+    // out.logVThetaChol = VThetaChol.diagonal().array().log().sum();
+    
+    // Eigen::SelfAdjointEigenSolver<MatrixXd> es(tempV, Eigen::EigenvaluesOnly);
+    // VectorXd ev = es.eigenvalues();
+    // out.minEig = ev(0);
+    // out.maxEig = ev(ev.size() - 1);
+    // const int nNonPos = (ev.array() <= 0.0).count();
+    // Rcout << " | min=" << out.minEig
+    //       << " | max=" << out.maxEig
+    //       << " | cond=" << (out.minEig > 0 ? out.maxEig / out.minEig : R_PosInf)
+    //       << "\n";
   } // end 2+ terminal nodes
+
+  
 
   out.termT2 = (out.draw).dot(out.draw);
   out.nTerm = double(pX);
+  // out.termT2 = 0;
+  // out.nTerm = 0;
+  // for (std::size_t s = 0; s < nodes.size(); ++s) {
+  //   if (out.Xd.col(s).sum() > 1) {
+  //     out.termT2 += out.draw(s) * out.draw(s);
+  //     out.nTerm += 1;
+  //     Rcout << out.Xd.col(s).sum() << " ";
+  //   }
+  // }
+
+  // Rcout << nodes.size() << " : " << out.nTerm << "\n";
+  // Rcout << out.draw.maxCoeff() << "\n";
 
   return(out);
 } // end drawMHR
@@ -174,8 +214,8 @@ void tdlnmTreeMCMC(int t, Node *tree, tdlmCtr *ctr, tdlmLog *dgn,
                   (log(treevar) * 0.5 * (mhr.nTerm - mhr0.nTerm));
     }
     
-    if (log(R::runif(0, 1)) < ratio) {
-      mhr0 = mhr;
+    if (log(R::runif(0, 1)) < ratio && mhr.valid) {
+      mhr0 = std::move(mhr);
       success = 2;
       tree->accept();
       dlnmTerm = tree->listTerminal();
@@ -194,8 +234,7 @@ void tdlnmTreeMCMC(int t, Node *tree, tdlmCtr *ctr, tdlmLog *dgn,
                 mhr0.termT2 / (ctr->sigma2 * ctr->nu));
 
   if ((ctr->tau)(t) != (ctr->tau)(t)) {
-    // Rcout << ctr->gamma << "\n" << ctr->sigma2 << " " << ctr->tau << "\n" << ctr->Omega.mean();
-    stop("\nNaN values occured during model run, rerun model.\n");
+    Rcout << "\nNaN values (tau) occured during model run.\n";
   }
   
   ctr->nTerm(t) = mhr0.nTerm;
@@ -284,7 +323,7 @@ Rcpp::List tdlnm_Cpp(const Rcpp::List model)
   // V_gamma for ZI model
   Eigen::MatrixXd VgInv1(ctr->pZ1, ctr->pZ1);    
   VgInv1 = (ctr->Z1).transpose() * (ctr->Z1);    
-  VgInv1.diagonal().array() += 1.0 / 10000.0;      
+  VgInv1.diagonal().array() += 1.0 / 100000.0;      
   ctr->Vg1 = VgInv1.inverse();
   VgInv1.resize(0,0);    
   ctr->VgChol1 = (ctr->Vg1).llt().matrixL();
@@ -292,7 +331,7 @@ Rcpp::List tdlnm_Cpp(const Rcpp::List model)
   // V_gamma for (Gaussian / Binary / NB model) 
   Eigen::MatrixXd VgInv(ctr->pZ, ctr->pZ);
   VgInv = (ctr->Z).transpose() * (ctr->Z);
-  VgInv.diagonal().array() += 1.0 / 10000.0;
+  VgInv.diagonal().array() += 1.0 / 100000.0;
   ctr->Vg = VgInv.inverse();
   VgInv.resize(0,0);
   ctr->VgChol = (ctr->Vg).llt().matrixL();    
@@ -436,7 +475,6 @@ Rcpp::List tdlnm_Cpp(const Rcpp::List model)
   
   // * Initial values and draws
   ctr->fhat.resize(ctr->n);                         (ctr->fhat).setZero();
-  ctr->R = ctr->Ystar; 
   ctr->gamma.resize(ctr->pZ);
   // Load initial params for faster convergence in binomial model
   if (ctr->binomial) {
@@ -444,12 +482,13 @@ Rcpp::List tdlnm_Cpp(const Rcpp::List model)
     ctr->Omega = rcpp_pgdraw(ctr->binomialSize, ctr->fhat + ctr->Z * ctr->gamma);
     ctr->Zw = ctr->Omega.asDiagonal() * ctr->Z;
     ctr->VgInv = ctr->Z.transpose() * ctr->Zw;
-    ctr->VgInv.diagonal().array() += 1 / 1000.0;
+    ctr->VgInv.diagonal().array() += 1 / 100000.0;
     ctr->Vg = ctr->VgInv.inverse();
     ctr->VgChol = ctr->Vg.llt().matrixL();
     // recalculate 'pseudo-Y' = kappa / omega, kappa = (y - n_b)/2
     ctr->Ystar = ctr->kappa.array() / ctr->Omega.array();
   }
+  ctr->R = ctr->Ystar; 
   ctr->totTerm = 0;
   ctr->sumTermT2 = 0;
   ctr->nu = 1.0; 
@@ -495,12 +534,13 @@ Rcpp::List tdlnm_Cpp(const Rcpp::List model)
     } // end update trees
 
     // * Update model
-    ctr->R = ctr->Ystar - ctr->fhat - ctr->deltaRE; 
     tdlmModelEst(ctr);
     rHalfCauchyFC(&(ctr->nu), ctr->totTerm, ctr->sumTermT2 / ctr->sigma2);
     if ((ctr->sigma2 != ctr->sigma2) || (ctr->nu != ctr->nu)) {
-      // Rcout << ctr->gamma << "\n" << ctr->sigma2 << " " << ctr->nu << "\n" << ctr->Omega.mean() << " " << ctr->Y.mean();
-      stop("\nNaN values occured during model run, rerun model.\n");
+      delete prog; delete ctr; delete dgn; delete Exp;
+      for (s = 0; s < trees.size(); ++s)
+        delete trees[s];
+      stop("\nNaN values (sigma2, nu) occured during model run.\n");
     }
 
     // * Record
@@ -558,7 +598,7 @@ Rcpp::List tdlnm_Cpp(const Rcpp::List model)
   MatrixXd wMat = dgn->wMat; 
 
   delete prog;
-  // delete ctr;
+  delete ctr;
   delete dgn;
   delete Exp;
   for (s = 0; s < trees.size(); ++s)
